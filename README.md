@@ -41,6 +41,15 @@ Workflow `.github/workflows/android.yml`:
 - проверяет, что у собранного APK действительно `minSdkVersion=30`;
 - на тег `v*` дополнительно создаёт GitHub Release с APK.
 
+Workflow `.github/workflows/upstream-refresh.yml`:
+
+- каждую неделю (понедельник, 04:00 UTC) и вручную проверяет свежий `dev` upstream;
+- если upstream ушёл вперёд, перебазирует порт (`scripts/update-upstream.sh`), пересобирает APK и проверяет `minSdk`;
+- только после успешной сборки коммитит обновлённые `UPSTREAM_COMMIT` и `patches/` и пушит в `main`;
+- если патч перестал накладываться или сборка упала, ничего не коммитится, а прогон падает (GitHub пришлёт уведомление).
+
+Вручную: Actions → Weekly upstream refresh → Run workflow (можно указать другой ref upstream).
+
 ## Что изменено в порте
 
 Патчи в `patches/` (каждый — отдельный коммит с описанием):
