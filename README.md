@@ -16,6 +16,16 @@ UPSTREAM_COMMIT           коммит upstream, на который рассч�
 
 `port.sh` всегда собирает дерево заново из чистого upstream, поэтому результат воспроизводим: тот же коммит upstream + те же патчи = тот же исходник.
 
+## Установка и обновления через Obtainium
+
+Репозиторий для Obtainium: `https://github.com/meetmonday/opencode-android11`
+
+1. Obtainium → **Add App** → вставить URL репозитория.
+2. Obtainium берёт APK `opencode-android11.apk` из последнего GitHub Release.
+3. Каждый push в `main` публикует релиз `v0.1.<N>` с подписанным APK, поэтому обновления приходят сами.
+
+APK подписан постоянным ключом проекта, поэтому Obtainium-обновления ставятся поверх без переустановки. Debug-сборка для разработки имеет другой package id (`ai.opencode.mobilecode.debug`) и ставится рядом с release-приложением (`ai.opencode.mobilecode`).
+
 ## Локальная сборка
 
 ```bash

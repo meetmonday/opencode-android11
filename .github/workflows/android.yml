@@ -1,9 +1,8 @@
-name: Build Android 11 APK
+name: Android 11 build
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -13,6 +12,11 @@ concurrency:
 
 permissions:
   contents: write
+
+env:
+  # A push to main publishes a signed GitHub Release (Obtainium updates from it);
+  # pull requests and manual runs keep the debug artifact.
+  IS_RELEASE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   build:
@@ -38,25 +42,80 @@ jobs:
         run: ./scripts/port.sh
 
       - name: Build debug APK
+        if: env.IS_RELEASE != 'true'
         working-directory: .work/opencode-mobile/android
         run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Build release APK
+        if: env.IS_RELEASE == 'true'
+        working-directory: .work/opencode-mobile/android
+        env:
+          OC_VERSION_CODE: ${{ github.run_number }}
+          OC_VERSION_NAME: v0.1.${{ github.run_number }}
+        run: ./gradlew :app:assembleRelease --no-daemon
 
       - name: Verify minSdk is 30
         working-directory: .work/opencode-mobile/android
         run: |
-          APK=app/build/outputs/apk/debug/app-debug.apk
+          APK=$(find app/build/outputs/apk -name '*.apk' | head -1)
+          echo "APK: $APK"
           BADGING=$("$ANDROID_HOME/build-tools/37.0.0/aapt" dump badging "$APK")
           echo "$BADGING" | grep -E "^(package|sdkVersion|targetSdkVersion)"
           echo "$BADGING" | grep -q "sdkVersion:'30'"
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload debug APK
+        if: env.IS_RELEASE != 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: opencode-android11-debug-apk
           path: .work/opencode-mobile/android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 14
 
-      - name: Attach APK to release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Sign release APK
+        if: env.IS_RELEASE == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          BT="$ANDROID_HOME/build-tools/37.0.0"
+          UNSIGNED=$(find .work/opencode-mobile/android/app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "Signing $UNSIGNED"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign \
+            --ks "$RUNNER_TEMP/keystore.jks" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --out opencode-android11.apk \
+            "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify --print-certs opencode-android11.apk | head -3
+
+      - name: Upload release APK
+        if: env.IS_RELEASE == 'true'
+        uses: actions/upload-artifact@v4
         with:
-          files: .work/opencode-mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          name: opencode-android11-release-apk
+          path: opencode-android11.apk
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: env.IS_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v0.1.${{ github.run_number }}"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" opencode-android11.apk --clobber
+          else
+            gh release create "$TAG" opencode-android11.apk \
+              --title "OpenCode for Android 11 $TAG" \
+              --notes "Android 11 (API 30) build of OpenCode Mobile.
+
+          - Upstream: $(cat UPSTREAM_COMMIT)
+          - minSdk: 30, targetSdk: 37
+          - Signed with the project's release key: updates install over the previous version.
+          - Install: opencode-android11.apk (Obtainium picks it up from this release)."
+          fi
