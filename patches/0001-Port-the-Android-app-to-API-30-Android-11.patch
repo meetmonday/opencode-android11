@@ -1,0 +1,1298 @@
+From e1a3d71e1586acfbd964e9d13a65f2b8e5091e8a Mon Sep 17 00:00:00 2001
+From: OpenCode Android 11 port <port@opencode.local>
+Date: Tue, 22 Dec 2026 13:57:49 +0500
+Subject: [PATCH] Port the Android app to API 30 (Android 11)
+
+Lower minSdk from 33 to 30 and add runtime fallbacks for APIs
+that Android 11 doesn't have: AGSL RuntimeShader visuals, VibratorManager
+and vibration primitives/attributes, RoundedCorner, LocaleManager,
+AppSearch, OnBackInvokedDispatcher (AndroidX dispatcher instead),
+UiModeManager.setApplicationNightMode, BitmapShader.filterMode,
+PackageInfoFlags, AudioManager.OnModeChangedListener, LocationRequest,
+the photo picker, InputStream.readNBytes, PiP builder methods,
+POST_NOTIFICATIONS and data extraction rules.
+---
+ android/app/src/main/AndroidManifest.xml      |  1 +
+ .../kotlin/ai/opencode/app/MainActivity.kt    |  2 +
+ android/app/src/main/res/xml/backup_rules.xml | 11 +++
+ .../src/main/kotlin/OpenCodePlugins.kt        |  2 +-
+ .../ai/opencode/core/haptics/HapticsClient.kt | 17 ++++-
+ .../core/sound/SoundEffectsPlayback.kt        |  7 +-
+ .../ai/opencode/core/ui/DynamicSystemTheme.kt |  6 ++
+ .../opencode/feature/composer/AgentPicker.kt  | 14 ++--
+ .../feature/composer/ComposerFileImport.kt    | 21 +++++-
+ .../feature/composer/DictationAudio.kt        | 24 ++++--
+ .../feature/composer/DictationClient.kt       |  8 ++
+ .../composer/DictationRecordingService.kt     |  5 +-
+ .../feature/composer/SharedLocation.kt        | 17 ++++-
+ .../drawer/catchup/CatchUpDriftField.kt       |  5 +-
+ .../feature/drawer/motion/DrawerMotion.kt     |  2 +
+ .../feature/media/MediaPresentation.kt        | 64 ++++++++++------
+ .../agentfiles/AgentFilePictureInPicture.kt   | 11 ++-
+ .../feature/session/ComposerQuoteViews.kt     | 14 ++--
+ .../session/agentactivity/AgentActivityOrb.kt | 74 ++++++++++++++++---
+ .../feature/settings/AppLanguageClient.kt     | 10 +++
+ .../opencode/feature/settings/AppVersion.kt   |  8 +-
+ .../settings/connection/ConnectionScope.kt    | 36 +++++++--
+ .../settings/onboarding/ResonanceField.kt     | 15 ++++
+ .../widgets/home/HomeWidgetLabActivity.kt     |  2 +-
+ .../system/intents/SystemSearchIndex.kt       |  3 +
+ .../notifications/SessionNotifications.kt     |  6 +-
+ .../system/widgets/home/HomeWidgets.kt        |  2 +-
+ android/feature/transcript/build.gradle.kts   |  1 +
+ .../feature/transcript/list/TranscriptList.kt | 18 +++--
+ .../transcript/user/AgentMessageReveal.kt     |  7 +-
+ .../transcript/user/TranscriptUserBubble.kt   | 17 +++--
+ .../ai/opencode/feature/voice/DotScopeView.kt |  3 +-
+ .../opencode/feature/voice/LivingOrbView.kt   | 31 ++++++--
+ .../feature/voice/VoiceAudioEngine.kt         | 23 ++++--
+ .../feature/voice/VoiceHapticEngine.kt        | 16 +++-
+ 35 files changed, 397 insertions(+), 106 deletions(-)
+ create mode 100644 android/app/src/main/res/xml/backup_rules.xml
+
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index f3bb178..08d5b82 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -10,6 +10,7 @@
+         android:name=".OpenCodeApplication"
+         android:allowBackup="true"
+         android:dataExtractionRules="@xml/data_extraction_rules"
++        android:fullBackupContent="@xml/backup_rules"
+         android:enableOnBackInvokedCallback="true"
+         android:icon="@mipmap/ic_launcher"
+         android:label="@string/app_name"
+diff --git a/android/app/src/main/kotlin/ai/opencode/app/MainActivity.kt b/android/app/src/main/kotlin/ai/opencode/app/MainActivity.kt
+index 5ec9406..1e2f7f1 100644
+--- a/android/app/src/main/kotlin/ai/opencode/app/MainActivity.kt
++++ b/android/app/src/main/kotlin/ai/opencode/app/MainActivity.kt
+@@ -24,6 +24,7 @@ import android.content.pm.PackageManager
+ import androidx.activity.result.contract.ActivityResultContracts
+ import kotlinx.coroutines.CompletableDeferred
+ import android.os.Bundle
++import android.os.Build
+ import android.os.Process
+ import android.os.SystemClock
+ import android.view.KeyEvent
+@@ -214,6 +215,7 @@ class MainActivity : ComponentActivity(), SessionKeyboardShortcutHost {
+ 
+     /** The splash's day/night colour follows the app's night mode, so that mirrors Appearance. */
+     private fun followAppearanceNightMode() {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+         val uiModeManager = getSystemService(UiModeManager::class.java)
+         lifecycleScope.launch {
+             shared(ThemeSharedKeys.appearanceColorScheme).flow.collect { scheme ->
+diff --git a/android/app/src/main/res/xml/backup_rules.xml b/android/app/src/main/res/xml/backup_rules.xml
+new file mode 100644
+index 0000000..2e2efaa
+--- /dev/null
++++ b/android/app/src/main/res/xml/backup_rules.xml
+@@ -0,0 +1,11 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++  Backup and device transfer on Android 11 and older (data_extraction_rules.xml is Android 12+).
++  Same exclusions as there: composer state, attachments and snapshots stay on this phone.
++-->
++<full-backup-content>
++    <exclude domain="file" path="support/composer-state.json" />
++    <exclude domain="file" path="support/ComposerAttachments/" />
++    <exclude domain="file" path="support/" />
++    <exclude domain="file" path="documents/" />
++</full-backup-content>
+diff --git a/android/build-logic/src/main/kotlin/OpenCodePlugins.kt b/android/build-logic/src/main/kotlin/OpenCodePlugins.kt
+index 6ac886c..d87e125 100644
+--- a/android/build-logic/src/main/kotlin/OpenCodePlugins.kt
++++ b/android/build-logic/src/main/kotlin/OpenCodePlugins.kt
+@@ -15,7 +15,7 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinAndroidProjectExtension
+ object OpenCodeBuild {
+     const val COMPILE_SDK = 37
+     const val COMPILE_SDK_MINOR = 1
+-    const val MIN_SDK = 33
++    const val MIN_SDK = 30
+     const val TARGET_SDK = 37
+ }
+ 
+diff --git a/android/core/src/main/kotlin/ai/opencode/core/haptics/HapticsClient.kt b/android/core/src/main/kotlin/ai/opencode/core/haptics/HapticsClient.kt
+index 1e8b4d2..5d037a3 100644
+--- a/android/core/src/main/kotlin/ai/opencode/core/haptics/HapticsClient.kt
++++ b/android/core/src/main/kotlin/ai/opencode/core/haptics/HapticsClient.kt
+@@ -8,6 +8,7 @@ import ai.opencode.core.diagnostics.LabMarks
+ import ai.opencode.core.log.AppLog
+ import android.media.AudioManager
+ import android.content.Context
++import android.os.Build
+ import android.os.VibrationAttributes
+ import android.os.VibrationEffect
+ import android.os.VibrationEffect.Composition
+@@ -114,9 +115,13 @@ fun <T> HapticEffect(haptic: Haptic, trigger: T, condition: (old: T, new: T) ->
+  */
+ internal class LiveHaptics(context: Context) {
+     private val context = context.applicationContext
+-    private val vibrator: Vibrator =
++    private val vibrator: Vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+         (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+-    private val primitives = vibrator.areAllPrimitivesSupported(
++    } else {
++        @Suppress("DEPRECATION")
++        context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
++    }
++    private val primitives = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && vibrator.areAllPrimitivesSupported(
+         Composition.PRIMITIVE_CLICK,
+         Composition.PRIMITIVE_TICK,
+         Composition.PRIMITIVE_LOW_TICK,
+@@ -146,7 +151,8 @@ internal class LiveHaptics(context: Context) {
+ 
+     private val tracer = Executors.newSingleThreadExecutor { Thread(it, "haptics-trace").apply { isDaemon = true } }
+ 
+-    private val touch = VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH)
++    private val touch: VibrationAttributes? =
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH) else null
+     private val grainEffects = arrayOfNulls<VibrationEffect>(FieldGrain.Kind.entries.size * FieldGrain.LEVELS)
+ 
+     /** One field grain: a single primitive on touch attributes, or nothing without primitive support. */
+@@ -162,7 +168,10 @@ internal class LiveHaptics(context: Context) {
+             effect = VibrationEffect.startComposition().addPrimitive(primitive, FieldGrain.scale(level)).compose()
+             grainEffects[index] = effect
+         }
+-        runCatching { vibrator.vibrate(effect, touch) }
++        runCatching {
++            val attributes = touch
++            if (attributes != null) vibrator.vibrate(effect, attributes) else vibrator.vibrate(effect)
++        }
+             .onFailure { AppLog.app.error { "Field haptic failed: ${it::class.java.simpleName}" } }
+     }
+ 
+diff --git a/android/core/src/main/kotlin/ai/opencode/core/sound/SoundEffectsPlayback.kt b/android/core/src/main/kotlin/ai/opencode/core/sound/SoundEffectsPlayback.kt
+index d20c6c1..d30d0ab 100644
+--- a/android/core/src/main/kotlin/ai/opencode/core/sound/SoundEffectsPlayback.kt
++++ b/android/core/src/main/kotlin/ai/opencode/core/sound/SoundEffectsPlayback.kt
+@@ -13,6 +13,7 @@ import android.media.AudioDeviceInfo
+ import android.media.AudioManager
+ import android.media.MediaPlayer
+ import android.os.Handler
++import android.os.Build
+ import android.os.HandlerThread
+ import androidx.lifecycle.DefaultLifecycleObserver
+ import androidx.lifecycle.Lifecycle
+@@ -242,8 +243,10 @@ class SoundEffectsPlayback(
+                     }
+                 }, handler)
+                 handler.post { ready = true }
+-                audioManager.addOnModeChangedListener(handler::post) { mode ->
+-                    center.post(SoundEffectsEvent.Interruption(began = mode != AudioManager.MODE_NORMAL))
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                    audioManager.addOnModeChangedListener(handler::post) { mode ->
++                        center.post(SoundEffectsEvent.Interruption(began = mode != AudioManager.MODE_NORMAL))
++                    }
+                 }
+             }
+             return playback
+diff --git a/android/core/src/main/kotlin/ai/opencode/core/ui/DynamicSystemTheme.kt b/android/core/src/main/kotlin/ai/opencode/core/ui/DynamicSystemTheme.kt
+index 35dc885..2e96a86 100644
+--- a/android/core/src/main/kotlin/ai/opencode/core/ui/DynamicSystemTheme.kt
++++ b/android/core/src/main/kotlin/ai/opencode/core/ui/DynamicSystemTheme.kt
+@@ -1,9 +1,12 @@
+ package ai.opencode.core.ui
+ 
+ import android.content.Context
++import android.os.Build
+ import androidx.compose.material3.ColorScheme
++import androidx.compose.material3.darkColorScheme
+ import androidx.compose.material3.dynamicDarkColorScheme
+ import androidx.compose.material3.dynamicLightColorScheme
++import androidx.compose.material3.lightColorScheme
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.remember
+ import androidx.compose.ui.graphics.Color
+@@ -20,6 +23,9 @@ import androidx.compose.ui.platform.LocalContext
+ object DynamicSystemTheme {
+     /** The wallpaper's Material colour scheme. */
+     fun colorScheme(context: Context, isDark: Boolean): ColorScheme {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
++            return if (isDark) darkColorScheme() else lightColorScheme()
++        }
+         if (isDark) {
+             return dynamicDarkColorScheme(context)
+         }
+diff --git a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/AgentPicker.kt b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/AgentPicker.kt
+index de25f3c..71d55f3 100644
+--- a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/AgentPicker.kt
++++ b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/AgentPicker.kt
+@@ -16,8 +16,8 @@ import ai.opencode.feature.composer.plusmenu.findActivity
+ import ai.opencode.server.model.AgentDisplayName
+ import ai.opencode.server.model.OpenCodeAutocompleteAgent
+ import android.os.SystemClock
+-import android.window.OnBackInvokedCallback
+-import android.window.OnBackInvokedDispatcher
++import androidx.activity.OnBackPressedCallback
++import androidx.activity.OnBackPressedDispatcherOwner
+ import androidx.compose.foundation.clickable
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Box
+@@ -228,9 +228,13 @@ private fun AgentMenuBackHandler(enabled: Boolean, onBack: () -> Unit) {
+     val currentOnBack by rememberUpdatedState(onBack)
+     DisposableEffect(activity, enabled) {
+         if (!enabled) return@DisposableEffect onDispose { }
+-        val callback = OnBackInvokedCallback { currentOnBack() }
+-        activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback)
+-        onDispose { activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
++        val dispatcher = (activity as? OnBackPressedDispatcherOwner)?.onBackPressedDispatcher
++            ?: return@DisposableEffect onDispose { }
++        val callback = object : OnBackPressedCallback(true) {
++            override fun handleOnBackPressed() = currentOnBack()
++        }
++        dispatcher.addCallback(callback)
++        onDispose { callback.remove() }
+     }
+ }
+ 
+diff --git a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/ComposerFileImport.kt b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/ComposerFileImport.kt
+index 354b5f8..f7d6a6c 100644
+--- a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/ComposerFileImport.kt
++++ b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/ComposerFileImport.kt
+@@ -12,6 +12,7 @@ import android.content.Intent
+ import android.graphics.Bitmap
+ import android.media.MediaMetadataRetriever
+ import android.net.Uri
++import android.os.Build
+ import android.provider.MediaStore
+ import android.provider.OpenableColumns
+ import androidx.compose.runtime.getValue
+@@ -173,7 +174,18 @@ object ComposerUriStaging {
+             throw error
+         }
+         val declared = resolver.getType(source)?.takeIf { it != "application/octet-stream" }
+-        val head = runCatching { destination.inputStream().use { it.readNBytes(4096) } }.getOrDefault(ByteArray(0))
++        val head = runCatching {
++            destination.inputStream().use { input ->
++                val buffer = ByteArray(4096)
++                var read = 0
++                while (read < buffer.size) {
++                    val count = input.read(buffer, read, buffer.size - read)
++                    if (count < 0) break
++                    read += count
++                }
++                buffer.copyOf(read)
++            }
++        }.getOrDefault(ByteArray(0))
+         return ComposerStagedFile(
+             id = id,
+             name = fileName,
+@@ -194,6 +206,13 @@ object ComposerPickers {
+      * when the server takes uploads ([includesVideos]). Needs no storage permission.
+      */
+     fun photosIntent(maxItems: Int = AttachmentPickerButton.MAX_PHOTO_SELECTION, includesVideos: Boolean): Intent {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
++            return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
++                addCategory(Intent.CATEGORY_OPENABLE)
++                type = if (includesVideos) "*/*" else "image/*"
++                if (maxItems > 1) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
++            }
++        }
+         val intent = Intent(MediaStore.ACTION_PICK_IMAGES)
+         if (maxItems > 1) intent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, maxItems)
+         if (!includesVideos) intent.type = "image/*"
+diff --git a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationAudio.kt b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationAudio.kt
+index 0bc049c..2991264 100644
+--- a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationAudio.kt
++++ b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationAudio.kt
+@@ -21,6 +21,7 @@ import android.media.AudioRecordingConfiguration
+ import android.media.MediaRecorder
+ import android.os.Bundle
+ import android.os.Handler
++import android.os.Build
+ import android.os.Looper
+ import android.os.SystemClock
+ import kotlinx.coroutines.CoroutineScope
+@@ -802,9 +803,11 @@ private object LiveDictationAudioEvents {
+                 playing = now
+             }
+         }, main)
+-        // A call taking the audio.
+-        audioManager.addOnModeChangedListener(Executor(main::post)) { mode ->
+-            if (isCallMode(mode)) handler(DictationAudioEvent.InterruptionBegan)
++        // A call taking the audio (Android 12+; older versions have no mode listener).
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            audioManager.addOnModeChangedListener(Executor(main::post)) { mode ->
++                if (isCallMode(mode)) handler(DictationAudioEvent.InterruptionBegan)
++            }
+         }
+         // Devices coming and going.
+         audioManager.registerAudioDeviceCallback(object : AudioDeviceCallback() {
+@@ -896,10 +899,15 @@ object LiveCapture {
+             if (previous != null && id != previous) onEvent(DictationCaptureEvent.Interrupted)
+         }
+         record.addOnRoutingChangedListener(routing, main)
+-        val modes = AudioManager.OnModeChangedListener { mode ->
+-            if (LiveDictationAudioEvents.isCallMode(mode)) onEvent(DictationCaptureEvent.Interrupted)
++        val modes: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            val listener = AudioManager.OnModeChangedListener { mode ->
++                if (LiveDictationAudioEvents.isCallMode(mode)) onEvent(DictationCaptureEvent.Interrupted)
++            }
++            audioManager.addOnModeChangedListener(Executor(main::post), listener)
++            listener
++        } else {
++            null
+         }
+-        audioManager.addOnModeChangedListener(Executor(main::post), modes)
+         val recordings = object : AudioManager.AudioRecordingCallback() {
+             override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
+                 val mine = configs.firstOrNull { it.clientAudioSessionId == record.audioSessionId } ?: return
+@@ -916,7 +924,9 @@ object LiveCapture {
+             },
+             removeObservers = {
+                 record.removeOnRoutingChangedListener(routing)
+-                audioManager.removeOnModeChangedListener(modes)
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && modes != null) {
++                    audioManager.removeOnModeChangedListener(modes as AudioManager.OnModeChangedListener)
++                }
+                 audioManager.unregisterAudioRecordingCallback(recordings)
+             },
+         )
+diff --git a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationClient.kt b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationClient.kt
+index c991198..1ec0432 100644
+--- a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationClient.kt
++++ b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationClient.kt
+@@ -494,6 +494,14 @@ private class SpeechSetup(private val context: Context) {
+      */
+     private suspend fun setup(install: Boolean): Language = mutex.withLock {
+         resolved?.let { return it }
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
++            // Before Android 13 there is no on-device recognition API: use the default recognizer.
++            val available = withContext(Dispatchers.Main) { SpeechRecognizer.isRecognitionAvailable(context) }
++            if (!available) throw DictationError.LocaleUnsupported()
++            val result = Language(Locale.getDefault().toLanguageTag(), onDevice = false, isInstallFallback = false)
++            resolved = result
++            return@withLock result
++        }
+         val onDevice = withContext(Dispatchers.Main) { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }
+         val available = withContext(Dispatchers.Main) { SpeechRecognizer.isRecognitionAvailable(context) }
+         if (!onDevice && !available) throw DictationError.LocaleUnsupported()
+diff --git a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationRecordingService.kt b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationRecordingService.kt
+index b011337..7825e98 100644
+--- a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationRecordingService.kt
++++ b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/DictationRecordingService.kt
+@@ -12,6 +12,7 @@ import android.content.Context
+ import android.content.Intent
+ import android.content.pm.PackageManager
+ import android.content.pm.ServiceInfo
++import android.os.Build
+ import android.os.IBinder
+ 
+ /**
+@@ -80,7 +81,9 @@ class DictationRecordingService : Service() {
+             .setOngoing(true)
+             .setContentTitle("OpenCode")
+             .setContentText(getString(R.string.composer_dictation_notification_text))
+-            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED)
++        }
+         packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
+             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+             builder.setContentIntent(PendingIntent.getActivity(this, 0, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+diff --git a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/SharedLocation.kt b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/SharedLocation.kt
+index d6f86d8..bd5c219 100644
+--- a/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/SharedLocation.kt
++++ b/android/feature/composer/src/main/kotlin/ai/opencode/feature/composer/SharedLocation.kt
+@@ -30,6 +30,7 @@ import android.location.Location
+ import android.location.LocationListener
+ import android.location.LocationManager
+ import android.location.LocationRequest
++import android.os.Build
+ import android.net.Uri
+ import android.provider.Settings
+ import androidx.annotation.StringRes
+@@ -388,10 +389,18 @@ private object LiveLocation {
+             return@callbackFlow
+         }
+         val listener = LocationListener { trySend(it) }
+-        val request = LocationRequest.Builder(1_000L).setQuality(LocationRequest.QUALITY_HIGH_ACCURACY).build()
+-        val executor: Executor = context.mainExecutor
+-        for (provider in providers) {
+-            runCatching { manager.requestLocationUpdates(provider, request, executor, listener) }
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            val request = LocationRequest.Builder(1_000L).setQuality(LocationRequest.QUALITY_HIGH_ACCURACY).build()
++            val executor: Executor = context.mainExecutor
++            for (provider in providers) {
++                runCatching { manager.requestLocationUpdates(provider, request, executor, listener) }
++            }
++        } else {
++            val looper = android.os.Looper.getMainLooper()
++            for (provider in providers) {
++                @Suppress("DEPRECATION")
++                runCatching { manager.requestLocationUpdates(provider, 1_000L, 0f, listener, looper) }
++            }
+         }
+         awaitClose { manager.removeUpdates(listener) }
+     }
+diff --git a/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/catchup/CatchUpDriftField.kt b/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/catchup/CatchUpDriftField.kt
+index 5bd87fd..42f66cb 100644
+--- a/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/catchup/CatchUpDriftField.kt
++++ b/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/catchup/CatchUpDriftField.kt
+@@ -3,6 +3,7 @@ package ai.opencode.feature.drawer.catchup
+ import ai.opencode.core.motion.rememberReduceMotion
+ import ai.opencode.core.ui.OpenCodeTheme
+ import android.graphics.RuntimeShader
++import android.os.Build
+ import android.view.accessibility.AccessibilityManager
+ import androidx.compose.foundation.Canvas
+ import androidx.compose.foundation.layout.WindowInsets
+@@ -104,7 +105,7 @@ internal fun rememberTouchExplorationEnabled(): Boolean {
+ }
+ /** Owns the shader and its uniforms. */
+ internal class CatchUpDriftRenderer {
+-    private val shader = RuntimeShader(SHADER)
++    private val shader by lazy(LazyThreadSafetyMode.NONE) { RuntimeShader(SHADER) }
+     private val startTime = clock()
+ 
+     fun update(
+@@ -120,6 +121,8 @@ internal class CatchUpDriftRenderer {
+         safeBottomPx: Float,
+     ): RuntimeShader? {
+         if (widthPx < 1 || heightPx < 1 || scale <= 0) return null
++        // AGSL is Android 13+; the field is simply absent before it.
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+         val widthPt = widthPx / scale
+         val heightPt = heightPx / scale
+         val cols = floor(widthPt / PITCH_PT)
+diff --git a/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/motion/DrawerMotion.kt b/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/motion/DrawerMotion.kt
+index 99be3d6..be8fa1f 100644
+--- a/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/motion/DrawerMotion.kt
++++ b/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/motion/DrawerMotion.kt
+@@ -9,6 +9,7 @@ import ai.opencode.core.motion.SpringSolver
+ import ai.opencode.core.motion.motionFrameLoop
+ import ai.opencode.core.motion.rememberFrameDurationSeconds
+ import ai.opencode.feature.drawer.list.DrawerListShortcuts
++import android.os.Build
+ import android.view.RoundedCorner
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.State
+@@ -203,6 +204,7 @@ object DrawerCorner {
+ 
+     /** The window's bottom corner radius in px (0 on a square display). */
+     fun displayRadiusPx(view: android.view.View): Int {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return 0
+         val insets = view.rootWindowInsets ?: return 0
+         val left = insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0
+         val right = insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0
+diff --git a/android/feature/media/src/main/kotlin/ai/opencode/feature/media/MediaPresentation.kt b/android/feature/media/src/main/kotlin/ai/opencode/feature/media/MediaPresentation.kt
+index 16df4bc..e0bd02b 100644
+--- a/android/feature/media/src/main/kotlin/ai/opencode/feature/media/MediaPresentation.kt
++++ b/android/feature/media/src/main/kotlin/ai/opencode/feature/media/MediaPresentation.kt
+@@ -19,6 +19,9 @@ import android.window.BackEvent
+ import android.window.OnBackAnimationCallback
+ import android.window.OnBackInvokedCallback
+ import android.window.OnBackInvokedDispatcher
++import androidx.activity.OnBackPressedCallback
++import androidx.activity.OnBackPressedDispatcherOwner
++import androidx.annotation.RequiresApi
+ import androidx.compose.animation.core.animate
+ import androidx.compose.animation.core.tween
+ import androidx.compose.foundation.Canvas
+@@ -1561,9 +1564,13 @@ internal fun MediaBackHandler(enabled: Boolean, onBack: () -> Unit) {
+     val currentOnBack by rememberUpdatedState(onBack)
+     DisposableEffect(activity, enabled) {
+         if (!enabled) return@DisposableEffect onDispose { }
+-        val callback = OnBackInvokedCallback { currentOnBack() }
+-        activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback)
+-        onDispose { activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
++        val dispatcher = (activity as? OnBackPressedDispatcherOwner)?.onBackPressedDispatcher
++            ?: return@DisposableEffect onDispose { }
++        val callback = object : OnBackPressedCallback(true) {
++            override fun handleOnBackPressed() = currentOnBack()
++        }
++        dispatcher.addCallback(callback)
++        onDispose { callback.remove() }
+     }
+ }
+ 
+@@ -1587,29 +1594,44 @@ internal fun MediaPredictiveBackHandler(
+     val currentOnInvoked by rememberUpdatedState(onInvoked)
+     DisposableEffect(activity, enabled) {
+         if (!enabled) return@DisposableEffect onDispose { }
+-        // Android 13 reports no gesture progress to apps, so back there only dismisses.
+-        val callback = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+-            OnBackInvokedCallback { currentOnInvoked() }
+-        } else object : OnBackAnimationCallback {
+-            override fun onBackStarted(backEvent: BackEvent) {
+-                currentOnStarted()
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
++            // Below Android 14 the app gets no gesture progress: Back just dismisses.
++            val dispatcher = (activity as? OnBackPressedDispatcherOwner)?.onBackPressedDispatcher
++                ?: return@DisposableEffect onDispose { }
++            val callback = object : OnBackPressedCallback(true) {
++                override fun handleOnBackPressed() = currentOnInvoked()
+             }
++            dispatcher.addCallback(callback)
++            return@DisposableEffect onDispose { callback.remove() }
++        }
++        val callback = activity.registerPredictiveBackCallback(
++            onStarted = { currentOnStarted() },
++            onProgressed = { progress, fromRightEdge -> currentOnProgressed(progress, fromRightEdge) },
++            onCancelled = { currentOnCancelled() },
++            onInvoked = { currentOnInvoked() },
++        )
++        onDispose { activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
++    }
++}
+ 
+-            override fun onBackProgressed(backEvent: BackEvent) {
+-                currentOnProgressed(backEvent.progress, backEvent.swipeEdge == BackEvent.EDGE_RIGHT)
+-            }
++@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
++private fun Activity.registerPredictiveBackCallback(
++    onStarted: () -> Unit,
++    onProgressed: (progress: Float, fromRightEdge: Boolean) -> Unit,
++    onCancelled: () -> Unit,
++    onInvoked: () -> Unit,
++): OnBackInvokedCallback {
++    val callback = object : OnBackAnimationCallback {
++        override fun onBackStarted(backEvent: BackEvent) = onStarted()
+ 
+-            override fun onBackCancelled() {
+-                currentOnCancelled()
+-            }
++        override fun onBackProgressed(backEvent: BackEvent) = onProgressed(backEvent.progress, backEvent.swipeEdge == BackEvent.EDGE_RIGHT)
+ 
+-            override fun onBackInvoked() {
+-                currentOnInvoked()
+-            }
+-        }
+-        activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback)
+-        onDispose { activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
++        override fun onBackCancelled() = onCancelled()
++
++        override fun onBackInvoked() = onInvoked()
+     }
++    onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback)
++    return callback
+ }
+ 
+ internal tailrec fun Context.findActivity(): Activity? = when (this) {
+diff --git a/android/feature/media/src/main/kotlin/ai/opencode/feature/media/agentfiles/AgentFilePictureInPicture.kt b/android/feature/media/src/main/kotlin/ai/opencode/feature/media/agentfiles/AgentFilePictureInPicture.kt
+index 4e9d5c1..c0ad071 100644
+--- a/android/feature/media/src/main/kotlin/ai/opencode/feature/media/agentfiles/AgentFilePictureInPicture.kt
++++ b/android/feature/media/src/main/kotlin/ai/opencode/feature/media/agentfiles/AgentFilePictureInPicture.kt
+@@ -12,6 +12,7 @@ import android.content.Intent
+ import android.content.IntentFilter
+ import android.content.pm.PackageManager
+ import android.graphics.drawable.Icon
++import android.os.Build
+ import android.util.Rational
+ import androidx.activity.ComponentActivity
+ import androidx.compose.runtime.Composable
+@@ -98,7 +99,9 @@ internal class AgentFilePictureInPicture(private val activity: ComponentActivity
+         // The activity's params outlive the page: nothing starts PiP once the video is gone.
+         if (isSupported) {
+             runCatching {
+-                activity.setPictureInPictureParams(PictureInPictureParams.Builder().setAutoEnterEnabled(false).setActions(emptyList()).build())
++                val builder = PictureInPictureParams.Builder().setActions(emptyList())
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) builder.setAutoEnterEnabled(false)
++                activity.setPictureInPictureParams(builder.build())
+             }
+         }
+     }
+@@ -119,9 +122,11 @@ internal class AgentFilePictureInPicture(private val activity: ComponentActivity
+     private fun params(): PictureInPictureParams {
+         val builder = PictureInPictureParams.Builder()
+             // Like AVKit's, the window follows the playing video home.
+-            .setAutoEnterEnabled(player.isPlaying)
+-            .setSeamlessResizeEnabled(true)
+             .setActions(listOf(playPauseAction()))
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++            builder.setAutoEnterEnabled(player.isPlaying)
++            builder.setSeamlessResizeEnabled(true)
++        }
+         aspectRatio()?.let(builder::setAspectRatio)
+         videoFrame?.let { frame ->
+             builder.setSourceRectHint(
+diff --git a/android/feature/session/src/main/kotlin/ai/opencode/feature/session/ComposerQuoteViews.kt b/android/feature/session/src/main/kotlin/ai/opencode/feature/session/ComposerQuoteViews.kt
+index e47bb2b..72d9605 100644
+--- a/android/feature/session/src/main/kotlin/ai/opencode/feature/session/ComposerQuoteViews.kt
++++ b/android/feature/session/src/main/kotlin/ai/opencode/feature/session/ComposerQuoteViews.kt
+@@ -21,8 +21,8 @@ import ai.opencode.feature.transcript.R as TranscriptR
+ import android.app.Activity
+ import android.content.Context
+ import android.content.ContextWrapper
+-import android.window.OnBackInvokedCallback
+-import android.window.OnBackInvokedDispatcher
++import androidx.activity.OnBackPressedCallback
++import androidx.activity.OnBackPressedDispatcherOwner
+ import androidx.compose.animation.AnimatedVisibility
+ import androidx.compose.animation.core.MutableTransitionState
+ import androidx.compose.animation.fadeIn
+@@ -297,9 +297,13 @@ private fun CommentPanelBackHandler(enabled: Boolean, onBack: () -> Unit) {
+     val currentOnBack by rememberUpdatedState(onBack)
+     DisposableEffect(activity, enabled) {
+         if (!enabled) return@DisposableEffect onDispose { }
+-        val callback = OnBackInvokedCallback { currentOnBack() }
+-        activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_OVERLAY, callback)
+-        onDispose { activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
++        val dispatcher = (activity as? OnBackPressedDispatcherOwner)?.onBackPressedDispatcher
++            ?: return@DisposableEffect onDispose { }
++        val callback = object : OnBackPressedCallback(true) {
++            override fun handleOnBackPressed() = currentOnBack()
++        }
++        dispatcher.addCallback(callback)
++        onDispose { callback.remove() }
+     }
+ }
+ 
+diff --git a/android/feature/session/src/main/kotlin/ai/opencode/feature/session/agentactivity/AgentActivityOrb.kt b/android/feature/session/src/main/kotlin/ai/opencode/feature/session/agentactivity/AgentActivityOrb.kt
+index 690a0b2..e5a8a3d 100644
+--- a/android/feature/session/src/main/kotlin/ai/opencode/feature/session/agentactivity/AgentActivityOrb.kt
++++ b/android/feature/session/src/main/kotlin/ai/opencode/feature/session/agentactivity/AgentActivityOrb.kt
+@@ -1,9 +1,12 @@
+ package ai.opencode.feature.session.agentactivity
+ 
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.graphics.lerp as lerpColor
+ import androidx.compose.ui.graphics.drawscope.DrawScope
+ import androidx.compose.ui.graphics.drawscope.translate
+ import androidx.compose.ui.graphics.nativeCanvas
+ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
++import android.os.Build
+ import kotlin.math.floor
+ import kotlin.math.max
+ import kotlin.math.min
+@@ -201,19 +204,72 @@ object AgentActivityOrb {
+         val m = margin(sizeDp) * density
+         val side = box + 2 * m
+         val packed = pack(field, cells, area = side, size = sizeDp, density = density, dark = dark, out = scratch)
+-        val shader = AgentActivityShaders.orbShader
+-        shader.setFloatUniform("header0", packed.header0)
+-        shader.setFloatUniform("header1", packed.header1)
+-        shader.setFloatUniform("glowRGB", packed.glowRGB)
+-        shader.setFloatUniform("neutral", packed.neutral)
+-        shader.setFloatUniform("neutralCore", packed.neutralCore)
+-        shader.setFloatUniform("accent", packed.accent)
+-        shader.setFloatUniform("accentCore", packed.accentCore)
+-        shader.setFloatUniform("cells", packed.cells)
+         translate((size.width - box) / 2 - m, (size.height - box) / 2 - m) {
++            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
++                // Without AGSL (Android 13+) the same field is drawn with plain Canvas dots.
++                drawOrbFallback(packed)
++                return@translate
++            }
++            val shader = AgentActivityShaders.orbShader
++            shader.setFloatUniform("header0", packed.header0)
++            shader.setFloatUniform("header1", packed.header1)
++            shader.setFloatUniform("glowRGB", packed.glowRGB)
++            shader.setFloatUniform("neutral", packed.neutral)
++            shader.setFloatUniform("neutralCore", packed.neutralCore)
++            shader.setFloatUniform("accent", packed.accent)
++            shader.setFloatUniform("accentCore", packed.accentCore)
++            shader.setFloatUniform("cells", packed.cells)
+             drawIntoCanvas { it.nativeCanvas.drawRect(0f, 0f, side, side, AgentActivityShaders.orbPaint) }
+         }
+     }
++
++    /** The orb without AGSL: the glow as a radial gradient, then the lit dots. */
++    private fun DrawScope.drawOrbFallback(packed: Packed) {
++        val pitch = packed.header0[2]
++        val originX = packed.header0[0]
++        val originY = packed.header0[1]
++        val dark = packed.header1[2] > 0.5f
++        val centre = androidx.compose.ui.geometry.Offset(originX + 3.5f * pitch, originY + 3.5f * pitch)
++        val glowAmount = packed.header1[0].coerceIn(0f, 1f)
++        val glowPeak = packed.header1[1].coerceIn(0f, 1f)
++        if (glowAmount > 1e-3f) {
++            val glow = Color(packed.glowRGB[0], packed.glowRGB[1], packed.glowRGB[2], (glowAmount * glowPeak).coerceIn(0f, 1f))
++            val radius = 3.6f * 2.2f * pitch
++            drawCircle(
++                brush = androidx.compose.ui.graphics.Brush.radialGradient(
++                    colors = listOf(glow, Color.Transparent),
++                    center = centre,
++                    radius = radius,
++                ),
++                radius = radius,
++                center = centre,
++            )
++        }
++        val neutral = Color(packed.neutral[0], packed.neutral[1], packed.neutral[2])
++        val neutralCore = Color(packed.neutralCore[0], packed.neutralCore[1], packed.neutralCore[2])
++        val accent = Color(packed.accent[0], packed.accent[1], packed.accent[2])
++        val accentCore = Color(packed.accentCore[0], packed.accentCore[1], packed.accentCore[2])
++        val a0 = packed.header1[3]
++        val top = if (dark) 0.96f else 1f
++        for (i in 0 until 49) {
++            val base = i * 4
++            val dotSize = packed.cells[base + 3]
++            if (dotSize <= 0f) continue
++            val row = i / 7
++            val column = i % 7
++            val dotCentre = androidx.compose.ui.geometry.Offset(originX + (column + 0.5f) * pitch, originY + (row + 0.5f) * pitch)
++            val light = packed.cells[base].coerceIn(0f, 1f)
++            val fresh = packed.cells[base + 1].coerceIn(0f, 1f)
++            val dotAccent = packed.cells[base + 2].coerceIn(0f, 1f)
++            val sstep = ((light - 0.03f) / 0.17f).coerceIn(0f, 1f)
++            val shrink = 1f + ((0.82f + 0.18f * fresh) - 1f) * sstep
++            val radius = (0.25f + 0.17f * light) * shrink * pitch * dotSize
++            val dotAlpha = (a0 + (top - a0) * light.coerceAtLeast(1e-5f)).coerceIn(0f, 1f)
++            val core = (light * light * 1.1f).coerceIn(0f, 0.9f) * (0.3f + 0.7f * fresh)
++            val rgb = lerpColor(lerpColor(neutral, neutralCore, core), lerpColor(accent, accentCore, core), dotAccent)
++            drawCircle(color = rgb.copy(alpha = dotAlpha), radius = radius, center = dotCentre)
++        }
++    }
+ }
+ 
+ /** [AgentActivityOrb.drawOrb] as a plain `DrawScope` call. */
+diff --git a/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/AppLanguageClient.kt b/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/AppLanguageClient.kt
+index 9b7f13f..51b2f0b 100644
+--- a/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/AppLanguageClient.kt
++++ b/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/AppLanguageClient.kt
+@@ -6,6 +6,7 @@ import ai.opencode.core.dependencies.dependency
+ import android.app.LocaleConfig
+ import android.app.LocaleManager
+ import android.icu.util.ULocale
++import android.os.Build
+ import android.os.LocaleList
+ import java.text.Normalizer
+ import java.util.Locale
+@@ -27,6 +28,15 @@ class AppLanguageClient(
+     companion object Key : DependencyKey<AppLanguageClient> {
+         override val liveValue: AppLanguageClient by lazy {
+             val context = dependency(AppContext)
++            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
++                // Per-app language is Android 13+: follow the system only.
++                return@lazy AppLanguageClient(
++                    supported = { emptyList() },
++                    current = { null },
++                    systemLocales = { listOf(Locale.getDefault()) },
++                    set = {},
++                )
++            }
+             val manager = context.getSystemService(LocaleManager::class.java)
+             AppLanguageClient(
+                 supported = {
+diff --git a/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/AppVersion.kt b/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/AppVersion.kt
+index 89932cd..f0e30d5 100644
+--- a/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/AppVersion.kt
++++ b/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/AppVersion.kt
+@@ -4,6 +4,7 @@ import ai.opencode.core.dependencies.AppContext
+ import ai.opencode.core.dependencies.dependency
+ import ai.opencode.core.strings.localized
+ import android.content.pm.PackageManager
++import android.os.Build
+ 
+ /**
+  * What's running, “Version 0.2.3 (226) · ec7d822”. Android reads the package's version name and
+@@ -25,7 +26,12 @@ data class AppVersion(val version: String, val build: String, val commit: String
+         private fun read(): AppVersion = runCatching {
+             val context = dependency(AppContext)
+             val pm = context.packageManager
+-            val info = pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_META_DATA.toLong()))
++            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_META_DATA.toLong()))
++            } else {
++                @Suppress("DEPRECATION")
++                pm.getPackageInfo(context.packageName, PackageManager.GET_META_DATA)
++            }
+             val commit = info.applicationInfo?.metaData?.getString("opencode.commit")?.takeIf { it.isNotEmpty() }
+             AppVersion(info.versionName ?: "?", info.longVersionCode.toString(), commit)
+         }.getOrElse { AppVersion("?", "?", null) }
+diff --git a/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/connection/ConnectionScope.kt b/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/connection/ConnectionScope.kt
+index ccc511f..c71bccb 100644
+--- a/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/connection/ConnectionScope.kt
++++ b/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/connection/ConnectionScope.kt
+@@ -4,8 +4,11 @@ import ai.opencode.core.motion.rememberReduceMotion
+ import ai.opencode.core.ui.OpenCodeTheme
+ import android.graphics.Bitmap
+ import android.graphics.BitmapShader
++import android.graphics.ColorMatrix
++import android.graphics.ColorMatrixColorFilter
+ import android.graphics.RuntimeShader
+ import android.graphics.Shader
++import android.os.Build
+ import androidx.compose.foundation.Canvas
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.LaunchedEffect
+@@ -17,6 +20,8 @@ import androidx.compose.runtime.withFrameNanos
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.graphics.ShaderBrush
+ import androidx.compose.ui.graphics.drawscope.DrawScope
++import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
++import androidx.compose.ui.graphics.nativeCanvas
+ import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.compose.LocalLifecycleOwner
+ import androidx.lifecycle.compose.currentStateAsState
+@@ -166,8 +171,8 @@ internal class ConnectionScopeRenderer {
+     var highContrast = false
+ 
+     private val raster = ConnectionTraceRaster()
+-    private val shader = RuntimeShader(ConnectionScopeShaders.CONNECTION_SCOPE_FRAGMENT)
+-    private val brush = ShaderBrush(shader)
++    private val shader by lazy(LazyThreadSafetyMode.NONE) { RuntimeShader(ConnectionScopeShaders.CONNECTION_SCOPE_FRAGMENT) }
++    private val brush by lazy(LazyThreadSafetyMode.NONE) { ShaderBrush(shader) }
+     private var grid: DotScopeGrid? = null
+     /** Two fields, alternated per frame, so the render thread never reads one being written. */
+     private var fields: List<Pair<Bitmap, BitmapShader>> = emptyList()
+@@ -193,9 +198,9 @@ internal class ConnectionScopeRenderer {
+             pixels = IntArray(next.count)
+             fields = List(2) {
+                 val bitmap = Bitmap.createBitmap(next.columns, next.rows, Bitmap.Config.ARGB_8888)
+-                bitmap to BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+-                    filterMode = BitmapShader.FILTER_MODE_NEAREST
+-                }
++                val bitmapShader = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) bitmapShader.filterMode = BitmapShader.FILTER_MODE_NEAREST
++                bitmap to bitmapShader
+             }
+             frameIndex = 0
+         }
+@@ -226,6 +231,27 @@ internal class ConnectionScopeRenderer {
+ 
+         raster.render(monitor.health, grid, now, elapsed, isStill, highContrast, pixels)
+         bitmap.setPixels(pixels, 0, grid.columns, 0, 0, grid.columns, grid.rows)
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
++            // Without AGSL (Android 13+) the CPU-lit field is drawn as a plain grey dot matrix.
++            scope.drawIntoCanvas { canvas ->
++                val paint = android.graphics.Paint().apply {
++                    colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
++                    alpha = 153
++                }
++                canvas.nativeCanvas.drawBitmap(
++                    bitmap,
++                    null,
++                    android.graphics.RectF(
++                        grid.originX,
++                        grid.originY,
++                        grid.originX + bitmap.width * grid.pitch,
++                        grid.originY + bitmap.height * grid.pitch,
++                    ),
++                    paint,
++                )
++            }
++            return
++        }
+         shader.setInputShader("field", fieldShader)
+ 
+         val (main, mainCore) = trace!!
+diff --git a/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/onboarding/ResonanceField.kt b/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/onboarding/ResonanceField.kt
+index 7616b81..b39128f 100644
+--- a/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/onboarding/ResonanceField.kt
++++ b/android/feature/settings/src/main/kotlin/ai/opencode/feature/settings/onboarding/ResonanceField.kt
+@@ -6,6 +6,7 @@ import ai.opencode.core.haptics.HapticsClient
+ import ai.opencode.core.motion.rememberReduceMotion
+ import ai.opencode.core.ui.OpenCodeTheme
+ import android.graphics.RuntimeShader
++import android.os.Build
+ import androidx.compose.foundation.gestures.awaitEachGesture
+ import androidx.compose.foundation.gestures.awaitFirstDown
+ import androidx.compose.foundation.layout.Spacer
+@@ -22,6 +23,8 @@ import androidx.compose.runtime.withFrameNanos
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.draw.drawWithCache
+ import androidx.compose.ui.geometry.Offset
++import androidx.compose.ui.graphics.Brush
++import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.graphics.nativeCanvas
+ import androidx.compose.ui.input.pointer.pointerInput
+ import androidx.compose.ui.input.pointer.positionChanged
+@@ -329,6 +332,18 @@ fun ResonanceFieldView(scene: ResonanceFieldScene, input: ResonanceFieldInput, m
+             .fillMaxSize()
+             .clearAndSetSemantics { }
+             .drawWithCache {
++                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
++                    // AGSL is Android 13+: a soft radial glow stands in for the field.
++                    return@drawWithCache onDrawBehind {
++                        drawRect(
++                            brush = Brush.radialGradient(
++                                colors = listOf(Color.White.copy(alpha = if (currentDark) 0.08f else 0.05f), Color.Transparent),
++                                center = center,
++                                radius = size.minDimension * 0.8f,
++                            ),
++                        )
++                    }
++                }
+                 val ground = RuntimeShader(ResonanceGroundShaderSource)
+                 val mark = RuntimeShader(ResonanceMarkShaderSource)
+                 onDrawBehind {
+diff --git a/android/feature/system/src/debug/kotlin/ai/opencode/feature/system/widgets/home/HomeWidgetLabActivity.kt b/android/feature/system/src/debug/kotlin/ai/opencode/feature/system/widgets/home/HomeWidgetLabActivity.kt
+index 4f57291..a9b5e7f 100644
+--- a/android/feature/system/src/debug/kotlin/ai/opencode/feature/system/widgets/home/HomeWidgetLabActivity.kt
++++ b/android/feature/system/src/debug/kotlin/ai/opencode/feature/system/widgets/home/HomeWidgetLabActivity.kt
+@@ -35,7 +35,7 @@ class HomeWidgetLabActivity : Activity() {
+         super.onCreate(savedInstanceState)
+         val name = intent.getStringExtra("widget") ?: return finish()
+         HomeWidgetFixtures.named(intent.getStringExtra("fixture"))?.let { fixture -> HomeWidgetStore.update(this) { fixture } }
+-        val home = HomeWidgets::class.java.packageName
++        val home = HomeWidgets::class.java.name.substringBeforeLast('.')
+         if (intent.getBooleanExtra("pin", false)) {
+             AppWidgetManager.getInstance(this).requestPinAppWidget(ComponentName(this, "$home.${name}WidgetReceiver"), null, null)
+             return finish()
+diff --git a/android/feature/system/src/main/kotlin/ai/opencode/feature/system/intents/SystemSearchIndex.kt b/android/feature/system/src/main/kotlin/ai/opencode/feature/system/intents/SystemSearchIndex.kt
+index 614e8b1..ef337e7 100644
+--- a/android/feature/system/src/main/kotlin/ai/opencode/feature/system/intents/SystemSearchIndex.kt
++++ b/android/feature/system/src/main/kotlin/ai/opencode/feature/system/intents/SystemSearchIndex.kt
+@@ -17,6 +17,7 @@ import android.app.appsearch.RemoveByDocumentIdRequest
+ import android.app.appsearch.SearchSpec
+ import android.app.appsearch.SetSchemaRequest
+ import android.content.Context
++import android.os.Build
+ import kotlinx.coroutines.suspendCancellableCoroutine
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
+@@ -50,6 +51,7 @@ internal object SystemSearchIndex {
+ 
+     /** Indexes what changed and removes what left the list (a deletion, or a session that aged out of it). */
+     suspend fun index(context: Context, server: SessionDirectory.Server, previous: SessionDirectory.Server?) = lock.withLock {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return@withLock
+         val current = server.sessions.mapTo(HashSet()) { it.id }
+         val removed = previous?.sessions.orEmpty().map { it.id }.filter { it !in current }
+         val unchanged = previous?.sessions.orEmpty().toSet()
+@@ -72,6 +74,7 @@ internal object SystemSearchIndex {
+ 
+     /** Removes a forgotten server's sessions. */
+     suspend fun remove(context: Context, serverKey: String) = lock.withLock {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return@withLock
+         val session = session(context) ?: return@withLock
+         val spec = SearchSpec.Builder().addFilterNamespaces(serverKey).build()
+         val result = suspendCancellableCoroutine { continuation ->
+diff --git a/android/feature/system/src/main/kotlin/ai/opencode/feature/system/notifications/SessionNotifications.kt b/android/feature/system/src/main/kotlin/ai/opencode/feature/system/notifications/SessionNotifications.kt
+index 0cb6909..8d021d6 100644
+--- a/android/feature/system/src/main/kotlin/ai/opencode/feature/system/notifications/SessionNotifications.kt
++++ b/android/feature/system/src/main/kotlin/ai/opencode/feature/system/notifications/SessionNotifications.kt
+@@ -212,15 +212,17 @@ class SessionNotifications internal constructor(private val tokens: PushTokenPro
+ 
+     fun permissionStatus(): NotificationPermission {
+         val context = dependency(AppContext)
+-        if (NotificationManagerCompat.from(context).areNotificationsEnabled() &&
++        val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+-        ) return NotificationPermission.Enabled
++        if (NotificationManagerCompat.from(context).areNotificationsEnabled() && granted) return NotificationPermission.Enabled
+         val asked = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE).getBoolean(ASKED, false)
+         return if (asked) NotificationPermission.Disabled else NotificationPermission.NotDetermined
+     }
+ 
+     /** Asks once (Android's dialog, from a see-through activity). */
+     suspend fun requestPermission(): NotificationPermission {
++        // Before Android 13 there is no notification permission to ask for.
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return permissionStatus()
+         if (permissionStatus() == NotificationPermission.NotDetermined) {
+             val request = synchronized(lock) {
+                 permissionRequest ?: CompletableDeferred<Boolean>().also { created ->
+diff --git a/android/feature/system/src/main/kotlin/ai/opencode/feature/system/widgets/home/HomeWidgets.kt b/android/feature/system/src/main/kotlin/ai/opencode/feature/system/widgets/home/HomeWidgets.kt
+index 81240a4..4ec0e6b 100644
+--- a/android/feature/system/src/main/kotlin/ai/opencode/feature/system/widgets/home/HomeWidgets.kt
++++ b/android/feature/system/src/main/kotlin/ai/opencode/feature/system/widgets/home/HomeWidgets.kt
+@@ -69,7 +69,7 @@ internal object HomeWidgetStore {
+ 
+ /** The redesigned home-screen widgets as a group: every receiver in this package. */
+ object HomeWidgets {
+-    private val PACKAGE = HomeWidgets::class.java.packageName + "."
++    private val PACKAGE = HomeWidgets::class.java.name.substringBeforeLast('.') + "."
+ 
+     /** Asks every placed widget to draw again, whether or not its process was alive to see the change. */
+     fun redraw(context: Context) {
+diff --git a/android/feature/transcript/build.gradle.kts b/android/feature/transcript/build.gradle.kts
+index 2d3f381..7b92ca2 100644
+--- a/android/feature/transcript/build.gradle.kts
++++ b/android/feature/transcript/build.gradle.kts
+@@ -10,6 +10,7 @@ android {
+ // app.
+ dependencies {
+     api(project(":feature:media"))
++    implementation(libs.androidx.activity.compose)
+     implementation(libs.coil.compose)
+     implementation(libs.jlatexmath.android)
+     // android.icu (time stamps), MimeTypeMap/Uri/ClipData (drag payloads) in JVM tests.
+diff --git a/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/list/TranscriptList.kt b/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/list/TranscriptList.kt
+index 014e977..da2bb3d 100644
+--- a/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/list/TranscriptList.kt
++++ b/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/list/TranscriptList.kt
+@@ -53,8 +53,8 @@ import ai.opencode.feature.transcript.user.findActivity
+ import ai.opencode.feature.transcript.user.userRunJoin
+ import android.os.SystemClock
+ import android.view.accessibility.AccessibilityManager
+-import android.window.OnBackInvokedCallback
+-import android.window.OnBackInvokedDispatcher
++import androidx.activity.OnBackPressedCallback
++import androidx.activity.OnBackPressedDispatcherOwner
+ import androidx.compose.animation.AnimatedVisibility
+ import androidx.compose.animation.core.FastOutLinearInEasing
+ import androidx.compose.animation.core.MutableTransitionState
+@@ -172,11 +172,15 @@ private fun ReplySelectionBackHandler(selection: TranscriptReplySelection) {
+     if (!selection.isSelected || WindowInsets.isImeVisible) return
+     val activity = LocalContext.current.findActivity() ?: return
+     DisposableEffect(activity, selection) {
+-        val callback = OnBackInvokedCallback { selection.clear(byReader = true) }
+-        // At the app's own priority, registered as the selection begins: what opens over it later
+-        // (the drawer, a menu, an in-window sheet) registers after it and takes Back first.
+-        activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+-        onDispose { activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
++        val dispatcher = (activity as? OnBackPressedDispatcherOwner)?.onBackPressedDispatcher
++            ?: return@DisposableEffect onDispose { }
++        val callback = object : OnBackPressedCallback(true) {
++            override fun handleOnBackPressed() = selection.clear(byReader = true)
++        }
++        // Registered as the selection begins: what opens over it later (the drawer, a menu, an
++        // in-window sheet) registers after it and takes Back first.
++        dispatcher.addCallback(callback)
++        onDispose { callback.remove() }
+     }
+ }
+ 
+diff --git a/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/user/AgentMessageReveal.kt b/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/user/AgentMessageReveal.kt
+index 287b3da..ab544e6 100644
+--- a/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/user/AgentMessageReveal.kt
++++ b/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/user/AgentMessageReveal.kt
+@@ -5,6 +5,7 @@ import ai.opencode.core.ui.OpenCodeTheme
+ import ai.opencode.feature.media.TranscriptMetrics
+ import ai.opencode.feature.transcript.TranscriptTunables
+ import android.graphics.RuntimeShader
++import android.os.Build
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.Immutable
+@@ -167,11 +168,13 @@ fun AgentMessageRevealLight(light: Double, corners: UserSurfaceCorners = UserSur
+ 
+ /** The reveal light's shader, drawn into a surface's own bounds (shared by [AgentMessageRevealLight] and the bubble fill). */
+ internal class AgentRevealGlow {
+-    private val shader = RuntimeShader(AGENT_REVEAL_GLOW_AGSL)
+-    private val brush = ShaderBrush(shader)
++    private val shader by lazy(LazyThreadSafetyMode.NONE) { RuntimeShader(AGENT_REVEAL_GLOW_AGSL) }
++    private val brush by lazy(LazyThreadSafetyMode.NONE) { ShaderBrush(shader) }
+ 
+     fun DrawScope.draw(light: Double, corners: UserSurfaceCorners, dark: Boolean) {
+         if (light <= 1e-4) return
++        // AGSL is Android 13+; without it the bubble draws its plain fill.
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+         val (lift, glow) = AgentMessageReveal.colors(dark)
+         val full = TranscriptMetrics.bubbleCornerRadius.value
+         val tight = UserMessageRun.tightRadius.value
+diff --git a/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/user/TranscriptUserBubble.kt b/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/user/TranscriptUserBubble.kt
+index 7b3527c..105029f 100644
+--- a/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/user/TranscriptUserBubble.kt
++++ b/android/feature/transcript/src/main/kotlin/ai/opencode/feature/transcript/user/TranscriptUserBubble.kt
+@@ -30,8 +30,8 @@ import ai.opencode.server.model.SessionLink
+ import android.app.Activity
+ import android.content.Context
+ import android.content.ContextWrapper
+-import android.window.OnBackInvokedCallback
+-import android.window.OnBackInvokedDispatcher
++import androidx.activity.OnBackPressedCallback
++import androidx.activity.OnBackPressedDispatcherOwner
+ import androidx.compose.runtime.CompositionLocalProvider
+ import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.ui.layout.LayoutCoordinates
+@@ -627,10 +627,15 @@ private fun SelectionBackHandler(onBack: () -> Unit) {
+     val activity = LocalContext.current.findActivity() ?: return
+     val current by rememberUpdatedState(onBack)
+     DisposableEffect(activity) {
+-        val callback = OnBackInvokedCallback { current() }
+-        // Above the app's own handlers (default priority), below a full-screen viewer (overlay).
+-        activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT + 1, callback)
+-        onDispose { activity.onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
++        val dispatcher = (activity as? OnBackPressedDispatcherOwner)?.onBackPressedDispatcher
++            ?: return@DisposableEffect onDispose { }
++        val callback = object : OnBackPressedCallback(true) {
++            override fun handleOnBackPressed() = current()
++        }
++        // Registered after the app's own handlers, so it takes Back first; a full-screen viewer
++        // registers later still and wins over it.
++        dispatcher.addCallback(callback)
++        onDispose { callback.remove() }
+     }
+ }
+ 
+diff --git a/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/DotScopeView.kt b/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/DotScopeView.kt
+index 1c021ef..dc944a7 100644
+--- a/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/DotScopeView.kt
++++ b/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/DotScopeView.kt
+@@ -12,6 +12,7 @@ import androidx.core.graphics.createBitmap
+ import android.graphics.BitmapShader
+ import android.graphics.ColorSpace
+ import android.graphics.RuntimeShader
++import android.os.Build
+ import android.graphics.Shader
+ import android.util.Half
+ import androidx.compose.foundation.Canvas
+@@ -254,7 +255,7 @@ class DotScopeRenderer private constructor() {
+                 pixels?.let { bitmap?.copyPixelsFromBuffer(it) }
+                 if (bitmap !== publishedBitmap) {
+                     val input = BitmapShader(checkNotNull(bitmap), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+-                        .apply { filterMode = BitmapShader.FILTER_MODE_NEAREST }
++                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) input.filterMode = BitmapShader.FILTER_MODE_NEAREST
+                     shader.setInputBuffer("field", input)
+                     publishedBitmap = bitmap
+                 }
+diff --git a/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/LivingOrbView.kt b/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/LivingOrbView.kt
+index c95a7a5..b11c75b 100644
+--- a/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/LivingOrbView.kt
++++ b/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/LivingOrbView.kt
+@@ -8,6 +8,7 @@ import android.graphics.BitmapShader
+ import android.graphics.ColorSpace
+ import android.graphics.RuntimeShader
+ import android.graphics.Shader
++import android.os.Build
+ import android.util.Half
+ import androidx.compose.foundation.Canvas
+ import androidx.compose.runtime.Composable
+@@ -22,6 +23,8 @@ import androidx.compose.runtime.withFrameNanos
+ import androidx.compose.ui.Modifier
+ import androidx.compose.ui.geometry.Offset
+ import androidx.compose.ui.geometry.Rect
++import androidx.compose.ui.graphics.Brush
++import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.graphics.ShaderBrush
+ import androidx.compose.ui.layout.onSizeChanged
+ import androidx.compose.ui.platform.LocalDensity
+@@ -147,8 +150,22 @@ fun LivingOrbView(config: LivingOrbConfig, modifier: Modifier = Modifier, isHidd
+             .clearAndSetSemantics {},
+     ) {
+         @Suppress("UNUSED_EXPRESSION") frame
+-        val brush = renderer.brush ?: return@Canvas
+-        drawRect(brush)
++        val brush = renderer.brush
++        if (brush != null) {
++            drawRect(brush)
++        } else {
++            // Without AGSL (Android 13+) a soft disc stands in for the orb.
++            val radius = this.size.minDimension * 0.5f
++            drawCircle(
++                brush = Brush.radialGradient(
++                    colors = listOf(Color.White.copy(alpha = 0.35f), Color.White.copy(alpha = 0.08f), Color.Transparent),
++                    center = center,
++                    radius = radius,
++                ),
++                radius = radius,
++                center = center,
++            )
++        }
+     }
+ }
+ 
+@@ -159,7 +176,7 @@ fun LivingOrbView(config: LivingOrbConfig, modifier: Modifier = Modifier, isHidd
+  * Android: the cell kernel runs on the CPU and its cells reach the shader as a half-float bitmap.
+  */
+ class WispOrbRenderer private constructor() {
+-    private val shader = RuntimeShader(WispOrbShaders.wispOrbFragment)
++    private val shader by lazy(LazyThreadSafetyMode.NONE) { RuntimeShader(WispOrbShaders.wispOrbFragment) }
+     private val sim = WispOrbSim()
+     private var columns = 0
+     /** Each cell's fast and slow phosphor for both voices, kept between frames. */
+@@ -197,8 +214,9 @@ class WispOrbRenderer private constructor() {
+         val texture = createBitmap(max(1, 2 * next), max(1, next), Bitmap.Config.RGBA_F16, hasAlpha = true, colorSpace = ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB))
+         bitmap = texture
+         pixels = ByteBuffer.allocateDirect(max(1, 2 * next) * max(1, next) * 8).order(ByteOrder.nativeOrder())
+-        val input = BitmapShader(texture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply { filterMode = BitmapShader.FILTER_MODE_NEAREST }
+-        shader.setInputBuffer("cells", input)
++        val input = BitmapShader(texture, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) input.filterMode = BitmapShader.FILTER_MODE_NEAREST
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) shader.setInputBuffer("cells", input)
+         columns = next
+         brush = null
+     }
+@@ -242,10 +260,11 @@ class WispOrbRenderer private constructor() {
+         WispOrbCells.evaluate(uniforms.data, phosphor, traces, cells)
+         upload()
+         for ((name, slot) in WispOrbShaders.rasterSlots) {
++            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) break
+             val o = slot * 4
+             shader.setFloatUniform(name, uniforms.data[o], uniforms.data[o + 1], uniforms.data[o + 2], uniforms.data[o + 3])
+         }
+-        if (brush == null) brush = ShaderBrush(shader)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && brush == null) brush = ShaderBrush(shader)
+         return true
+     }
+ 
+diff --git a/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/VoiceAudioEngine.kt b/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/VoiceAudioEngine.kt
+index 7014eab..6df93aa 100644
+--- a/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/VoiceAudioEngine.kt
++++ b/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/VoiceAudioEngine.kt
+@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
+ import android.media.*
+ import android.media.audiofx.*
+ import android.os.Handler
++import android.os.Build
+ import android.os.Looper
+ import android.os.Process
+ import java.io.File
+@@ -66,12 +67,16 @@ class LiveVoiceAudioSession(private val context: Context) : VoiceAudioSessionCon
+     private var observedMode: Int? = null
+     private val deviceIDs = mutableSetOf<Int>()
+     private val handler = Handler(Looper.getMainLooper())
+-    private val modeListener = AudioManager.OnModeChangedListener {
+-        val changed = synchronized(this) {
+-            val current = manager.mode
+-            (registered && current != observedMode).also { observedMode = current }
++    private val modeListener: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++        AudioManager.OnModeChangedListener {
++            val changed = synchronized(this) {
++                val current = manager.mode
++                (registered && current != observedMode).also { observedMode = current }
++            }
++            if (changed) routeChanged()
+         }
+-        if (changed) routeChanged()
++    } else {
++        null
+     }
+     private val devices = object : AudioDeviceCallback() {
+         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+@@ -160,7 +165,9 @@ class LiveVoiceAudioSession(private val context: Context) : VoiceAudioSessionCon
+             // registerAudioDeviceCallback immediately reports every existing device.
+             deviceIDs.addAll(manager.getDevices(AudioManager.GET_DEVICES_INPUTS or AudioManager.GET_DEVICES_OUTPUTS).map { it.id })
+             manager.registerAudioDeviceCallback(devices, handler)
+-            manager.addOnModeChangedListener(context.mainExecutor, modeListener)
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                (modeListener as? AudioManager.OnModeChangedListener)?.let { manager.addOnModeChangedListener(context.mainExecutor, it) }
++            }
+             // A selected communication device is an output override. Our route() writes it too.
+             registered = true
+         }
+@@ -169,7 +176,9 @@ class LiveVoiceAudioSession(private val context: Context) : VoiceAudioSessionCon
+         listeners.remove(id)
+         if (listeners.isEmpty() && registered) {
+             manager.unregisterAudioDeviceCallback(devices)
+-            manager.removeOnModeChangedListener(modeListener)
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                (modeListener as? AudioManager.OnModeChangedListener)?.let { manager.removeOnModeChangedListener(it) }
++            }
+             registered = false
+             deviceIDs.clear()
+         }
+diff --git a/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/VoiceHapticEngine.kt b/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/VoiceHapticEngine.kt
+index 5e7e2eb..296a342 100644
+--- a/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/VoiceHapticEngine.kt
++++ b/android/feature/voice/src/main/kotlin/ai/opencode/feature/voice/VoiceHapticEngine.kt
+@@ -3,6 +3,7 @@ package ai.opencode.feature.voice
+ import ai.opencode.core.dependencies.*
+ import ai.opencode.core.log.AppLog
+ import android.content.Context
++import android.os.Build
+ import android.os.VibrationAttributes
+ import android.os.VibrationEffect
+ import android.os.Vibrator
+@@ -35,7 +36,12 @@ class VoiceHapticEngine(private val context: Context, private val clock: Clock =
+     private data class Scheduled(val kind: Kind, val anchor: Duration, val pattern: VoiceHapticPattern) {
+         val end get() = anchor + (pattern.duration + 0.012).seconds
+     }
+-    private val vibrator: Vibrator = context.getSystemService(VibratorManager::class.java).defaultVibrator
++    private val vibrator: Vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++        context.getSystemService(VibratorManager::class.java).defaultVibrator
++    } else {
++        @Suppress("DEPRECATION")
++        context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
++    }
+     private val scheduled = mutableListOf<Scheduled>()
+     private val lock = Any()
+     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+@@ -73,8 +79,12 @@ class VoiceHapticEngine(private val context: Context, private val clock: Clock =
+         }
+         if (amplitudes.all { it == 0 }) { vibrator.cancel(); return }
+         val (timings, levels) = waveformSteps(amplitudes)
+-        vibrator.vibrate(VibrationEffect.createWaveform(timings, levels, -1),
+-            VibrationAttributes.Builder().setUsage(VibrationAttributes.USAGE_TOUCH).build())
++        val waveform = VibrationEffect.createWaveform(timings, levels, -1)
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            vibrator.vibrate(waveform, VibrationAttributes.Builder().setUsage(VibrationAttributes.USAGE_TOUCH).build())
++        } else {
++            vibrator.vibrate(waveform)
++        }
+     }
+     override fun cancel(kind: Kind) = synchronized(lock) {
+         val now = clock.now()
