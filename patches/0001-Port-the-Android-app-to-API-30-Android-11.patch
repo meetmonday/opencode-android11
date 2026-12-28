@@ -1,4 +1,4 @@
-From e1a3d71e1586acfbd964e9d13a65f2b8e5091e8a Mon Sep 17 00:00:00 2001
+From 147339071bb9f9b055a1d2d12d07badb882089b7 Mon Sep 17 00:00:00 2001
 From: OpenCode Android 11 port <port@opencode.local>
 Date: Tue, 22 Dec 2026 13:57:49 +0500
 Subject: [PATCH] Port the Android app to API 30 (Android 11)
@@ -457,7 +457,7 @@ index 5bd87fd..42f66cb 100644
          val heightPt = heightPx / scale
          val cols = floor(widthPt / PITCH_PT)
 diff --git a/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/motion/DrawerMotion.kt b/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/motion/DrawerMotion.kt
-index 99be3d6..be8fa1f 100644
+index c64d6ad..412ec4d 100644
 --- a/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/motion/DrawerMotion.kt
 +++ b/android/feature/drawer/src/main/kotlin/ai/opencode/feature/drawer/motion/DrawerMotion.kt
 @@ -9,6 +9,7 @@ import ai.opencode.core.motion.SpringSolver
