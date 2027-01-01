@@ -47,7 +47,7 @@ adb install -r .work/opencode-mobile/android/app/build/outputs/apk/debug/app-deb
 
 Workflow `.github/workflows/android.yml`:
 
-- на каждый push/PR и вручную (`workflow_dispatch`) собирает debug-APK и прикладывает его артефактом;
+- на каждый push/PR и вручную (`workflow_dispatch`) собирает debug-APK и прикладывает его артефактом (вручную можно передать `release=true`, чтобы собрать подписанный релиз);
 - проверяет, что у собранного APK действительно `minSdkVersion=30`;
 - на тег `v*` дополнительно создаёт GitHub Release с APK.
 
@@ -55,7 +55,7 @@ Workflow `.github/workflows/upstream-refresh.yml`:
 
 - каждую неделю (понедельник, 04:00 UTC) и вручную проверяет свежий `dev` upstream;
 - если upstream ушёл вперёд, перебазирует порт (`scripts/update-upstream.sh`), пересобирает APK и проверяет `minSdk`;
-- только после успешной сборки коммитит обновлённые `UPSTREAM_COMMIT` и `patches/` и пушит в `main`;
+- только после успешной сборки коммитит обновлённые `UPSTREAM_COMMIT` и `patches/`, пушит в `main` и запускает подписанную release-сборку (`android.yml`, `release=true`), которая публикует новый релиз для Obtainium;
 - если патч перестал накладываться или сборка упала, ничего не коммитится, а прогон падает (GitHub пришлёт уведомление).
 
 Вручную: Actions → Weekly upstream refresh → Run workflow (можно указать другой ref upstream).

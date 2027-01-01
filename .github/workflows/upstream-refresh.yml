@@ -17,6 +17,7 @@ concurrency:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   refresh:
@@ -84,3 +85,12 @@ jobs:
           git add UPSTREAM_COMMIT patches
           git commit -m "Refresh upstream to $(cat UPSTREAM_COMMIT)"
           git push
+
+      - name: Publish signed release
+        if: steps.rebase.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Pushes made with GITHUB_TOKEN don't trigger push workflows, so
+          # explicitly dispatch the release build for the refreshed main.
+          gh workflow run android.yml --ref main -f release=true

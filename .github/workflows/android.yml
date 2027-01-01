@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release:
+        description: Build and publish a signed GitHub Release
+        type: boolean
+        default: false
 
 concurrency:
   group: android11-${{ github.ref }}
@@ -15,8 +20,8 @@ permissions:
 
 env:
   # A push to main publishes a signed GitHub Release (Obtainium updates from it);
-  # pull requests and manual runs keep the debug artifact.
-  IS_RELEASE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  # pull requests and manual runs keep the debug artifact unless release=true.
+  IS_RELEASE: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.release) }}
 
 jobs:
   build:
